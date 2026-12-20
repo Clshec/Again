@@ -55,6 +55,14 @@ Android APKs are published to every release, and [Obtainium](https://obtainium.i
 - Document restAPI
 - Squash Bugs
 
+## Video streaming and latency
+
+HandyCam now broadcasts video and audio frames to **independent bounded queues per client**. A second OBS/diagnostic viewer no longer steals frames from the first. For H.264/AVC, a new viewer waits for an IDR (keyframe), and a viewer that falls behind discards its old GOP and requests a fresh IDR rather than receiving unusable P-frames. MJPEG/audio queues discard stale data when a viewer is too slow. Disconnecting a viewer frees its queue.
+
+The H.264 encoder sends periodic IDRs approximately once per second (instead of encoding every frame as an IDR), and also requests an IDR for a new/recovering client. The encoder reader uses a 10 ms dequeue timeout (the Android API takes microseconds), and video timestamps use codec presentation times rather than reader scheduling times.
+
+For a smooth OBS preview, use a single camera stream at 30 FPS if possible. Extra viewers are now supported, but they still consume encoding/network resources. If you need lower *visual jitter* rather than lower *end-to-end delay*, try toggling the DroidCam OBS plugin's unbuffered option. More buffering can smooth bursts but increases latency. Use the included Android unit tests to validate per-client frame delivery.
+
 ## Build Instructions
 The easiest way to get going is to download and install [Android Studio](https://developer.android.com/studio) and use its inbuilt Version Control to clone/fork the HandyCam Repository. This should just work out of the box. Alternatively, you can use an IDE like VSCode and download the Android and JAVA JDKs separately. Then you need to point your system to them, for example:
 

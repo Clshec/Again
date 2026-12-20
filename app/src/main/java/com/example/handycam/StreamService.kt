@@ -32,7 +32,6 @@ import java.net.InetSocketAddress
 import java.net.BindException
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
-import java.util.concurrent.LinkedBlockingQueue
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
@@ -68,12 +67,11 @@ private const val ACTION_SET_PREVIEW_SURFACE = "com.example.handycam.ACTION_SET_
 @androidx.annotation.OptIn(markerClass = [androidx.camera.camera2.interop.ExperimentalCamera2Interop::class])
 @dagger.hilt.android.AndroidEntryPoint
 class StreamService : LifecycleService() {
-    // AVC needs a deeper queue to absorb I-frame bursts without dropping reference frames.
-    // MJPEG only ever needs the latest frame, but we share one queue so use the larger size.
-    private data class TimedFrame(val data: ByteArray, val ptsUs: Long)
-
-    private val frameQueue = LinkedBlockingQueue<TimedFrame>(16)
-    private var encoderDroppedFrames = 0
+    // Per-client queues prevent extra viewers from stealing video or audio frames.
+    private val videoFrames = FrameBroadcaster(16) { requestEncoderKeyFrame() }
+    private val audioFrames = FrameBroadcaster(16)
+    private var encoderPtsOriginUs = -1L
+    private var encoderPtsBaseRelativeUs = 0L
     private var serverThread: Thread? = null
     private var running = false
     private var serverSocket: ServerSocket? = null
@@ -88,7 +86,7 @@ class StreamService : LifecycleService() {
     private var requestedHeight: Int = 720
 
     private var encoder: MediaCodec? = null
-    private var avcConfig: ByteArray? = null
+    @Volatile private var avcConfig: ByteArray? = null
     private var avcBitrateUser: Int? = null
     // Camera2 + encoder surfaces
     private var cameraManager: CameraManager? = null
@@ -122,7 +120,6 @@ class StreamService : LifecycleService() {
     private var screenCaptureHandler: Handler? = null
 
     // Audio capture + AAC encode fields
-    private val audioFrameQueue = LinkedBlockingQueue<TimedFrame>(8)
     private var audioConfig: ByteArray? = null
     private var audioRecord: AudioRecord? = null
     private var audioEncoder: MediaCodec? = null
@@ -862,7 +859,7 @@ class StreamService : LifecycleService() {
         }
         serverThread?.interrupt()
         serverThread = null
-        frameQueue.clear()
+        videoFrames.clear()
         try {
             notifyStreamingState(false)
             val prefs = getSharedPreferences("handy_prefs", Context.MODE_PRIVATE)
@@ -916,10 +913,7 @@ class StreamService : LifecycleService() {
 
                 val jpeg = baos.toByteArray()
                 val ptsUs = getStreamRelativeTimeUs()
-                if (!frameQueue.offer(TimedFrame(jpeg, ptsUs))) {
-                    frameQueue.poll()
-                    frameQueue.offer(TimedFrame(jpeg, ptsUs))
-                }
+                videoFrames.publish(FrameBroadcaster.Frame(jpeg, ptsUs))
             } catch (e: Exception) {
                 Log.e(TAG, "Screen capture frame error", e)
             } finally {
@@ -996,8 +990,9 @@ class StreamService : LifecycleService() {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            // Shorter I-frame interval = faster recovery from dropped/corrupt frames
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 0)
+            // Use one IDR per second, plus IDRs requested on client join/recovery.
+            // Forcing every frame to be an IDR wastes bandwidth and encoder work.
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             try {
                 // CBR keeps bitrate predictable so the frame queue doesn't burst-overflow
                 setInteger(MediaFormat.KEY_BITRATE_MODE, android.media.MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
@@ -1010,10 +1005,22 @@ class StreamService : LifecycleService() {
         encoderInputSurface = encoder?.createInputSurface()
         encoder?.start()
         avcConfig = null
+        encoderPtsOriginUs = -1L
+        encoderPtsBaseRelativeUs = 0L
         encoderWidth = width
         encoderHeight = height
         cameraStateHolder.setEncoderSize(width, height)
         Log.i(TAG, "Encoder initialized (surface): ${width}x${height} @ ${fps}fps bitrate=$bitrate")
+    }
+
+    private fun requestEncoderKeyFrame() {
+        try {
+            encoder?.setParameters(android.os.Bundle().apply {
+                putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+            })
+        } catch (e: Exception) {
+            Log.w(TAG, "Cannot request AVC sync frame", e)
+        }
     }
 
     private fun startEncoderOutputReader() {
@@ -1030,7 +1037,8 @@ class StreamService : LifecycleService() {
                     val info = BufferInfo()
                     while (running && encoderOutputRunning) {
                         // short timeout so we drain quickly and avoid encoder internal backlog
-                        val outIndex = try { codec.dequeueOutputBuffer(info, 200) } catch (e: Exception) { -1 }
+                        // MediaCodec's timeout is in MICROSECONDS; 200 was a busy spin.
+                        val outIndex = try { codec.dequeueOutputBuffer(info, 10_000) } catch (e: Exception) { -1 }
                         if (outIndex >= 0) {
                             val outBuf = codec.getOutputBuffer(outIndex)
                             val outBytes = ByteArray(info.size)
@@ -1039,18 +1047,21 @@ class StreamService : LifecycleService() {
                                 avcConfig = outBytes
                                 Log.i(TAG, "Saved AVC config size=${outBytes.size}")
                             } else {
-                                val ptsUs = getStreamRelativeTimeUs()
-                                if (!frameQueue.offer(TimedFrame(outBytes, ptsUs))) {
-                                    // queue is full: drop the oldest frame to keep latest
-                                    frameQueue.poll()
-                                    if (!frameQueue.offer(TimedFrame(outBytes, ptsUs))) {
-                                        // if still failing, count drops for diagnostics
-                                        encoderDroppedFrames++
-                                        if (encoderDroppedFrames % 50 == 0) {
-                                            Log.w(TAG, "Encoder dropping frames; dropped total=$encoderDroppedFrames")
-                                        }
+                                // Preserve capture timing instead of timestamping when
+                                // this output-reader thread happens to drain the encoder.
+                                val ptsUs = if (info.presentationTimeUs > 0L) {
+                                    if (encoderPtsOriginUs < 0L) {
+                                        encoderPtsOriginUs = info.presentationTimeUs
+                                        // Match the existing audio stream clock at the first frame.
+                                        encoderPtsBaseRelativeUs = getStreamRelativeTimeUs()
                                     }
+                                    (encoderPtsBaseRelativeUs + info.presentationTimeUs - encoderPtsOriginUs)
+                                        .coerceAtLeast(0L)
+                                } else {
+                                    getStreamRelativeTimeUs()
                                 }
+                                val isKeyFrame = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                                videoFrames.publish(FrameBroadcaster.Frame(outBytes, ptsUs, isKeyFrame))
                             }
                             try { codec.releaseOutputBuffer(outIndex, false) } catch (e: Exception) { Log.w(TAG, "releaseOutputBuffer failed", e) }
                         } else if (outIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
@@ -1173,10 +1184,7 @@ class StreamService : LifecycleService() {
                 val jpeg = baos.toByteArray()
                 val ptsUs = getStreamRelativeTimeUs()
 
-                if (!frameQueue.offer(TimedFrame(jpeg, ptsUs))) {
-                    frameQueue.poll()
-                    frameQueue.offer(TimedFrame(jpeg, ptsUs))
-                }
+                videoFrames.publish(FrameBroadcaster.Frame(jpeg, ptsUs))
             }
 
         } catch (e: Exception) {
@@ -1188,6 +1196,7 @@ class StreamService : LifecycleService() {
 
     private fun handleClient(client: Socket) {
         client.soTimeout = 5000
+        var videoSubscription: FrameBroadcaster.Subscription? = null
         try {
             val input = client.getInputStream()
             val buf = ByteArray(1024)
@@ -1230,18 +1239,14 @@ class StreamService : LifecycleService() {
                         out.write(avcConfig)
                         out.flush()
                         Log.i(TAG, "Sent AVC config to client ${client.inetAddress}")
-                        // request a keyframe so the new client can start decoding immediately
-                        try {
-                            val params = android.os.Bundle()
-                            params.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
-                            encoder?.setParameters(params)
-                        } catch (_: Exception) {}
                     }
 
+                    val subscription = videoFrames.subscribe(requiresKeyFrame = isAvcClient)
+                    videoSubscription = subscription
                     var lastSent = 0L
                     while (running && !client.isClosed && client.isConnected) {
                         val frame = try {
-                            frameQueue.poll(pollTimeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+                            subscription.poll(pollTimeoutMs)
                         } catch (ie: InterruptedException) {
                             null
                         }
@@ -1291,6 +1296,7 @@ class StreamService : LifecycleService() {
         } catch (e: Exception) {
             Log.e(TAG, "Client handler error in service", e)
         } finally {
+            videoSubscription?.let(videoFrames::unsubscribe)
             try { client.close() } catch (_: Exception) {}
             Log.i(TAG, "Client disconnected (service)")
         }
@@ -1389,10 +1395,7 @@ class StreamService : LifecycleService() {
                             Log.i(TAG, "Got AAC config: ${bytes.size} bytes")
                         } else if (bytes.isNotEmpty()) {
                             val ptsUs = getStreamRelativeTimeUs()
-                            if (!audioFrameQueue.offer(TimedFrame(bytes, ptsUs))) {
-                                audioFrameQueue.poll()
-                                audioFrameQueue.offer(TimedFrame(bytes, ptsUs))
-                            }
+                            audioFrames.publish(FrameBroadcaster.Frame(bytes, ptsUs))
                         }
                         try { encoder.releaseOutputBuffer(outIdx, false) } catch (_: Exception) {}
                     }
@@ -1419,13 +1422,14 @@ class StreamService : LifecycleService() {
         try { audioEncoder?.stop(); audioEncoder?.release() } catch (_: Exception) {}
         audioEncoder = null
         audioConfig = null
-        audioFrameQueue.clear()
+        audioFrames.clear()
     }
 
     private fun handleAudioClient(client: Socket) {
         // No soTimeout on audio: we want to block in the frame loop
         client.soTimeout = 0
         val out = client.getOutputStream()
+        var audioSubscription: FrameBroadcaster.Subscription? = null
         try {
             // Wait up to 3s for the AAC config to arrive (encoder starts asynchronously)
             val deadline = System.currentTimeMillis() + 3000
@@ -1447,10 +1451,12 @@ class StreamService : LifecycleService() {
             out.flush()
             Log.i(TAG, "Sent AAC config (${config.size}B) to audio client ${client.inetAddress}")
 
-            // Stream audio frames
+            // Every audio client receives its own copy of the frame sequence.
+            val subscription = audioFrames.subscribe()
+            audioSubscription = subscription
             while (running && !client.isClosed && client.isConnected) {
                 val frame = try {
-                    audioFrameQueue.poll(200, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    subscription.poll(200)
                 } catch (_: InterruptedException) { null }
                 if (frame == null) continue
 
@@ -1469,6 +1475,7 @@ class StreamService : LifecycleService() {
         } catch (e: Exception) {
             Log.e(TAG, "Audio client handler error", e)
         } finally {
+            audioSubscription?.let(audioFrames::unsubscribe)
             try { client.close() } catch (_: Exception) {}
             Log.i(TAG, "Audio client disconnected")
         }
